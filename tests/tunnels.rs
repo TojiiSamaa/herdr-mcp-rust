@@ -8,26 +8,30 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const FAKE_SSH: &str = r#"#!/usr/bin/env python3
-import os, sys, socket, signal, subprocess, threading
+import os, sys, socket, signal, subprocess
+# single thread, like ssh: with threads, SIGTERM may land on a thread that cannot run the handler
 d = os.environ["HM_FAKE_DIR"]
 a = sys.argv[1:]
 local = a[a.index("-L") + 1].split(":", 1)[0]
 nc = subprocess.Popen(["sleep", "300"])
 with open(os.path.join(d, "pids"), "a") as f:
     f.write("ssh %d\nnc %d\n" % (os.getpid(), nc.pid))
+# reentrant: the parent-death signal can arrive twice (once per exiting thread of the parent)
 def bye(*_):
-    nc.terminate(); nc.wait(); os._exit(0)
+    os.kill(nc.pid, signal.SIGTERM); os._exit(0)
 signal.signal(signal.SIGTERM, bye); signal.signal(signal.SIGHUP, bye)
 tmp = local + ".t%d" % os.getpid()
 s = socket.socket(socket.AF_UNIX); s.bind(tmp); s.listen(64); os.replace(tmp, local)
-def serve(c):
-    f = c.makefile("rwb")
-    if f.readline():
-        f.write(b'{"id":"mcp","result":{"type":"workspace_list","workspaces":[]}}\n'); f.flush()
-    c.close()
 while True:
     c, _ = s.accept()
-    threading.Thread(target=serve, args=(c,), daemon=True).start()
+    c.settimeout(2)
+    try:
+        f = c.makefile("rwb")
+        if f.readline():
+            f.write(b'{"id":"mcp","result":{"type":"workspace_list","workspaces":[]}}\n'); f.flush()
+    except OSError:
+        pass
+    c.close()
 "#;
 
 struct Fx {
@@ -85,14 +89,17 @@ impl Fx {
             .collect()
     }
     /// fake ssh + fake nc still alive, after waiting up to 3 s for them to go
-    fn survivors(&self) -> Vec<u32> {
+    fn survivors(&self) -> Vec<String> {
         let t0 = Instant::now();
         loop {
             let mut all = self.pids("ssh");
             all.extend(self.pids("nc"));
             all.retain(|p| alive(*p));
             if all.is_empty() || t0.elapsed() > Duration::from_secs(3) {
-                return all;
+                return all
+                    .into_iter()
+                    .map(|p| std::fs::read_to_string(format!("/proc/{p}/stat")).unwrap_or_default())
+                    .collect();
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -140,7 +147,7 @@ fn tunnel_dies_when_the_server_is_killed() {
     m.kill9();
     assert_eq!(
         fx.survivors(),
-        Vec::<u32>::new(),
+        Vec::<String>::new(),
         "orphan ssh/nc after SIGKILL"
     );
 }
@@ -153,7 +160,7 @@ fn tunnel_dies_when_the_client_goes_away() {
     m.close_stdin();
     assert_eq!(
         fx.survivors(),
-        Vec::<u32>::new(),
+        Vec::<String>::new(),
         "orphan ssh/nc after stdin EOF"
     );
 }
@@ -188,5 +195,5 @@ fn two_servers_share_one_tunnel_and_survive_its_owner() {
     reach(&mut b);
     assert_eq!(fx.pids("ssh").len(), 2, "b reopened a tunnel");
     b.close_stdin();
-    assert_eq!(fx.survivors(), Vec::<u32>::new());
+    assert_eq!(fx.survivors(), Vec::<String>::new());
 }
