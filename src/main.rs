@@ -76,6 +76,11 @@ fn reply(ctx: &Ctx, id: &Value, result: Value) {
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "--version") {
+        let sha = option_env!("HERDR_GIT_SHA").unwrap_or("dev");
+        println!("herdr-mcp {} ({sha})", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     let cfg = policy::Config::from_env();
     let stats = Arc::new(stats::Stats::default());
     let backend = backend::select(&cfg, stats.clone());

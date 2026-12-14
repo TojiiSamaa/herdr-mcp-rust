@@ -1,9 +1,17 @@
+# Two kinds of release:
+# - a version tag (1.2.3) -> versioned release, notes taken from CHANGELOG.md;
+# - a dispatch on main (sent by the ci-tests "fusion" job after each auto-merge) -> rolling
+#   prerelease "edge" for the merged commit: binaries, SHA256SUMS and COMMIT (the full sha).
+#   Hosts that auto-update poll edge/COMMIT and install the binary when it changes.
+# Every binary embeds its commit: `herdr-mcp --version` -> "herdr-mcp 1.1.1 (<sha>)".
 name: release-binaries
 on:
   push:
     tags: ["[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
 permissions:
   contents: write
+concurrency: { group: "release-${{ github.ref }}", cancel-in-progress: false }
 jobs:
   build:
     strategy:
@@ -12,11 +20,13 @@ jobs:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, name: linux-x86_64 }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, name: linux-aarch64 }
     runs-on: ${{ matrix.os }}
+    env: { HERDR_GIT_SHA: "${{ github.sha }}" }
     steps:
       - uses: actions/checkout@v4
       - run: cargo test
       - run: cargo build --release --target ${{ matrix.target }}
       - run: cp target/${{ matrix.target }}/release/herdr-mcp herdr-mcp-${{ matrix.name }}
+      - run: ./herdr-mcp-${{ matrix.name }} --version | grep -F "($GITHUB_SHA)"
       - uses: actions/upload-artifact@v4
         with:
           name: bin-${{ matrix.name }}
@@ -24,17 +34,28 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-latest
+    env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: checksums and commit
+        run: |
+          cd dist && sha256sum herdr-mcp-* > SHA256SUMS && cd ..
+          echo "$GITHUB_SHA" > dist/COMMIT
       - name: notes = the CHANGELOG section of this version (fails if missing)
+        if: github.ref_type == 'tag'
         run: |
           v="${GITHUB_REF_NAME}"
           awk -v v="$v" '$0 ~ "^## \\[" v "\\]" {f=1; next} /^## \[/ {f=0} f' CHANGELOG.md > notes.md
           test -s notes.md
-      - run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes-file notes.md
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - if: github.ref_type == 'tag'
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes-file notes.md
+      - name: rolling edge prerelease = this commit
+        if: github.ref == 'refs/heads/main'
+        run: |
+          gh release delete edge --cleanup-tag --yes 2>/dev/null || true
+          gh release create edge dist/* --prerelease --latest=false --target "$GITHUB_SHA" \
+            --title "edge ($(git log -1 --format=%h))" --notes "Rolling build of main at $GITHUB_SHA. $(git log -1 --format=%s)"
