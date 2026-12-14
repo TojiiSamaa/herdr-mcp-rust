@@ -96,14 +96,6 @@ fn main() {
         meta: backend::load_meta().into_iter().collect(),
     });
 
-    // warm the tunnels while the client is still handshaking (real backend only)
-    if !ctx.cfg.test_mode {
-        let c = ctx.clone();
-        std::thread::spawn(move || {
-            let _ = tools::call(&c, "hosts_list", &json!({}));
-        });
-    }
-
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
@@ -184,4 +176,6 @@ fn main() {
             }
         }
     }
+    // stdin closed: the client is gone, take the tunnels down with us
+    ctx.backend.shutdown();
 }
