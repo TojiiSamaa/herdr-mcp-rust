@@ -1,0 +1,8 @@
+[Unit]
+Description=herdr-mcp: install the edge binary if it moved
+# install: copy the script to ~/.local/bin, these units to ~/.config/systemd/user,
+# then `systemctl --user enable --now herdr-mcp-suivre.timer` (and `loginctl enable-linger`).
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/herdr-mcp-suivre.sh
