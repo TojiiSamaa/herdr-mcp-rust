@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.1.1]
+- Tunnels no longer outlive the server. Each ssh tunnel runs in its own process group with `PR_SET_PDEATHSIG` (forked by one long-lived thread, since the signal follows the forking thread): it gets SIGTERM when the server dies, even on SIGKILL, and takes its ProxyCommand down with it. On stdin EOF the server stops its tunnels (SIGTERM to the group, then SIGKILL). Before: every server that went away left its ssh and `nc` processes behind (hundreds on a busy host).
+- One tunnel per host for all servers of a user: a live local socket is reused, and the decision is taken under a file lock (`herdr-mcp-<host>.lock`), so two servers never open two tunnels. If the owner goes away, the next call opens a new one.
+- Tunnels open on the first call to a host, no longer at startup.
+- `tests/tunnels.rs` replays the real path with a fake ssh: kill the server, close its stdin, start two servers; 0 orphan, 1 tunnel.
+
 ## [1.1.0]
 - Host file notes: `description`, `group`, `default_dir`, `aliases` per host. `hosts_list` returns them, every tool accepts an alias as `host`, a new session starts in `default_dir`. The host file becomes the inventory of the fleet.
 

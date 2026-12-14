@@ -16,6 +16,8 @@ pub trait Backend: Send + Sync {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, String>;
+    /// Stop what this process opened (tunnels). Called when the client goes away.
+    fn shutdown(&self) {}
 }
 
 #[derive(Clone, Debug)]
@@ -115,11 +117,70 @@ mod real {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    extern "C" {
+        fn prctl(option: i32, ...) -> i32;
+        fn getppid() -> i32;
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const PR_SET_PDEATHSIG: i32 = 1;
+    const SIGTERM: i32 = 15;
+    const SIGKILL: i32 = 9;
+
+    type Spawn = (Command, mpsc::Sender<std::io::Result<Child>>);
+
+    /// PR_SET_PDEATHSIG fires when the THREAD that forked the child exits, not the process:
+    /// every tunnel is forked by this one thread, which lives as long as the process.
+    fn spawn_tunnel(cmd: Command) -> std::io::Result<Child> {
+        static TX: std::sync::OnceLock<mpsc::Sender<Spawn>> = std::sync::OnceLock::new();
+        let tx = TX.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Spawn>();
+            std::thread::spawn(move || {
+                for (mut c, back) in rx {
+                    let _ = back.send(c.spawn());
+                }
+            });
+            tx
+        });
+        let (btx, brx) = mpsc::channel();
+        tx.send((cmd, btx))
+            .map_err(|_| std::io::Error::other("spawner gone"))?;
+        brx.recv()
+            .map_err(|_| std::io::Error::other("spawner gone"))?
+    }
+
+    /// Stop a tunnel and its ProxyCommand: SIGTERM to the whole process group, then SIGKILL.
+    fn stop(mut c: Child) {
+        let g = -(c.id() as i32);
+        unsafe { kill(g, SIGTERM) };
+        let t0 = Instant::now();
+        while matches!(c.try_wait(), Ok(None)) && t0.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        unsafe { kill(g, SIGKILL) };
+        let _ = c.wait();
+    }
+
+    type Slot = Arc<Mutex<Option<Child>>>;
 
     pub struct Real {
         hosts: BTreeMap<String, Target>,
-        tunnels: Mutex<BTreeMap<String, Child>>,
+        tunnels: Mutex<BTreeMap<String, Slot>>,
+    }
+
+    /// Wait until the local end of the tunnel accepts connections (or the ssh gave up).
+    fn wait_socket(local: &str, child: &mut Child) {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(5) {
+            if UnixStream::connect(local).is_ok() || !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     impl Real {
@@ -137,51 +198,73 @@ mod real {
                     target,
                     remote_socket,
                 } => {
-                    let local = format!("{}/herdr-mcp-{host}.sock", std::env::temp_dir().display());
-                    let mut t = self.tunnels.lock().unwrap();
-                    let alive = t
-                        .get_mut(host)
-                        .map(|c| matches!(c.try_wait(), Ok(None)))
-                        .unwrap_or(false);
-                    if !alive {
-                        if let Some(mut old) = t.remove(host) {
-                            let _ = old.kill();
-                            let _ = old.wait();
+                    let tmp = std::env::temp_dir();
+                    let local = format!("{}/herdr-mcp-{host}.sock", tmp.display());
+                    // one lock per host: other hosts never queue behind this one
+                    let slot = self
+                        .tunnels
+                        .lock()
+                        .unwrap()
+                        .entry(host.to_string())
+                        .or_default()
+                        .clone();
+                    let mut own = slot.lock().unwrap();
+                    if let Some(c) = own.as_mut() {
+                        if matches!(c.try_wait(), Ok(None)) {
+                            return Ok(local);
                         }
-                        let _ = std::fs::remove_file(&local);
-                        // One long-lived ssh process per host: no shell per command.
-                        let child = Command::new("ssh")
-                            .args([
-                                "-N",
-                                "-o",
-                                "BatchMode=yes",
-                                "-o",
-                                "ExitOnForwardFailure=yes",
-                                "-o",
-                                "ControlPath=none",
-                                "-o",
-                                "ServerAliveInterval=30",
-                                "-o",
-                                "StreamLocalBindUnlink=yes",
-                                "-L",
-                            ])
-                            .arg(format!("{local}:{remote_socket}"))
-                            .arg(target)
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .spawn()
-                            .map_err(|e| format!("ssh_spawn_failed: {e}"))?;
-                        t.insert(host.to_string(), child);
                     }
-                    // release the lock before waiting: other hosts must not queue behind this one
-                    drop(t);
-                    for _ in 0..500 {
-                        if std::path::Path::new(&local).exists() {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(10));
+                    if let Some(old) = own.take() {
+                        stop(old);
                     }
+                    // One tunnel per host for ALL herdr-mcp processes of this user: reuse a live
+                    // one, and decide under a file lock so two servers never open two tunnels.
+                    let lock = std::fs::File::create(tmp.join(format!("herdr-mcp-{host}.lock")))
+                        .map_err(|e| format!("tunnel_lock: {e}"))?;
+                    lock.lock().map_err(|e| format!("tunnel_lock: {e}"))?;
+                    if UnixStream::connect(&local).is_ok() {
+                        return Ok(local);
+                    }
+                    let _ = std::fs::remove_file(&local);
+                    let parent = std::process::id() as i32;
+                    let mut cmd = Command::new("ssh");
+                    cmd.args([
+                        "-N",
+                        "-o",
+                        "BatchMode=yes",
+                        "-o",
+                        "ExitOnForwardFailure=yes",
+                        "-o",
+                        "ControlPath=none",
+                        "-o",
+                        "ServerAliveInterval=30",
+                        "-o",
+                        "StreamLocalBindUnlink=yes",
+                        "-L",
+                    ])
+                    .arg(format!("{local}:{remote_socket}"))
+                    .arg(target)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    // own group: ssh and its ProxyCommand are stopped together
+                    .process_group(0);
+                    // The tunnel dies with this process, even on SIGKILL (no orphan ssh/nc).
+                    unsafe {
+                        cmd.pre_exec(move || {
+                            if prctl(PR_SET_PDEATHSIG, SIGTERM as std::ffi::c_ulong) != 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            if getppid() != parent {
+                                return Err(std::io::Error::from_raw_os_error(3));
+                            }
+                            Ok(())
+                        });
+                    }
+                    let mut child =
+                        spawn_tunnel(cmd).map_err(|e| format!("ssh_spawn_failed: {e}"))?;
+                    wait_socket(&local, &mut child);
+                    *own = Some(child);
                     Ok(local)
                 }
             }
@@ -192,6 +275,14 @@ mod real {
         fn hosts(&self) -> Vec<String> {
             self.hosts.keys().cloned().collect()
         }
+        fn shutdown(&self) {
+            let slots: Vec<Slot> = self.tunnels.lock().unwrap().values().cloned().collect();
+            for s in slots {
+                if let Some(c) = s.lock().unwrap().take() {
+                    stop(c);
+                }
+            }
+        }
         fn call(
             &self,
             host: &str,
@@ -200,8 +291,15 @@ mod real {
             timeout: Duration,
         ) -> Result<Value, String> {
             let path = self.socket_for(host)?;
-            let mut s = UnixStream::connect(&path)
-                .map_err(|e| format!("herdr_unreachable: {path}: {e}"))?;
+            let mut s = match UnixStream::connect(&path) {
+                Ok(s) => s,
+                // a shared tunnel whose owner just went away: open ours, once
+                Err(_) => {
+                    let path = self.socket_for(host)?;
+                    UnixStream::connect(&path)
+                        .map_err(|e| format!("herdr_unreachable: {path}: {e}"))?
+                }
+            };
             let _ = s.set_read_timeout(Some(timeout));
             let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
             let req = json!({"id":"mcp","method":method,"params":params});

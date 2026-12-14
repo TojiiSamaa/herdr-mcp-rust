@@ -5,7 +5,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 pub struct Mcp {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     out: BufReader<ChildStdout>,
     n: u64,
 }
@@ -24,7 +24,7 @@ impl Mcp {
         let out = BufReader::new(child.stdout.take().unwrap());
         let mut m = Mcp {
             child,
-            stdin,
+            stdin: Some(stdin),
             out,
             n: 0,
         };
@@ -34,7 +34,7 @@ impl Mcp {
     pub fn rpc(&mut self, method: &str, params: Value) -> Value {
         self.n += 1;
         let req = json!({"jsonrpc":"2.0","id":self.n,"method":method,"params":params});
-        writeln!(self.stdin, "{req}").unwrap();
+        writeln!(self.stdin.as_mut().unwrap(), "{req}").unwrap();
         loop {
             let mut l = String::new();
             self.out.read_line(&mut l).unwrap();
@@ -61,6 +61,22 @@ impl Mcp {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect()
+    }
+}
+
+impl Mcp {
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+    /// SIGKILL: the server gets no chance to clean up.
+    pub fn kill9(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+    /// Close stdin (the client went away) and wait for the server to exit.
+    pub fn close_stdin(&mut self) {
+        self.stdin.take();
+        let _ = self.child.wait();
     }
 }
 
