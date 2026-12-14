@@ -14,3 +14,21 @@ jobs:
       # Mutation test: with a deliberate real call in test mode, the egress proof (B) MUST fail.
       - name: egress proof must detect a leak
         run: "! cargo test --features mutant --test egress b_zero_connections_zero_spawn_in_test_mode"
+
+  # Auto-merge: a green PR into main from this repository (not a fork, not a draft, no
+  # "no-automerge" label) is squash-merged, then release-binaries is dispatched for the merged
+  # commit (a merge made with GITHUB_TOKEN triggers no push workflow). Hosts that follow the
+  # rolling "edge" prerelease pick the new binary up by themselves.
+  fusion:
+    needs: test
+    if: >-
+      github.event_name == 'pull_request' && github.base_ref == 'main' && !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !contains(github.event.pull_request.labels.*.name, 'no-automerge')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: { contents: write, pull-requests: write, actions: write }
+    env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
+    steps:
+      - run: gh pr merge "${{ github.event.pull_request.number }}" --squash --delete-branch --match-head-commit "${{ github.event.pull_request.head.sha }}"
+      - run: gh workflow run release-binaries.yml --ref main

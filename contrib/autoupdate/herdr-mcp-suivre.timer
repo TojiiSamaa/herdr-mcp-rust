@@ -1,0 +1,10 @@
+[Unit]
+Description=herdr-mcp: follow the edge prerelease every 2 min
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
